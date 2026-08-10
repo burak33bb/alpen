@@ -54,7 +54,10 @@ impl L1TxEntry {
     }
 
     pub fn is_valid(&self) -> bool {
-        !matches!(self.status, L1TxStatus::InvalidInputs)
+        !matches!(
+            self.status,
+            L1TxStatus::InvalidInputs | L1TxStatus::Abandoned
+        )
     }
 
     pub fn is_finalized(&self) -> bool {
@@ -94,6 +97,9 @@ pub enum L1TxStatus {
 
     /// The transaction is not included in L1 because it's inputs were invalid
     InvalidInputs,
+
+    /// The transaction was deliberately excluded from publication.
+    Abandoned,
 }
 
 impl fmt::Display for L1TxStatus {
@@ -122,6 +128,7 @@ impl fmt::Display for L1TxStatus {
                 )
             }
             Self::InvalidInputs => f.write_str("invalid_inputs"),
+            Self::Abandoned => f.write_str("abandoned"),
         }
     }
 }
@@ -135,6 +142,13 @@ impl fmt::Display for L1TxStatus {
 pub trait L1BroadcastDatabase: Send + Sync + 'static {
     /// Updates/Inserts a txentry to database. Returns Some(idx) if newly inserted else None
     fn put_tx_entry(&self, txid: Buf32, txentry: L1TxEntry) -> DbResult<Option<u64>>;
+
+    /// Atomically inserts a commit/reveal pair at consecutive indices.
+    fn put_tx_entry_pair(
+        &self,
+        commit: (Buf32, L1TxEntry),
+        reveal: (Buf32, L1TxEntry),
+    ) -> DbResult<(u64, u64)>;
 
     /// Updates an existing txentry
     fn put_tx_entry_by_idx(&self, idx: u64, txentry: L1TxEntry) -> DbResult<()>;
@@ -194,6 +208,7 @@ mod tests {
                 r#"{"status":"Finalized","confirmations":100,"block_hash":"0000000000000000000000000000000000000000000000000000000000000000","block_height":42}"#,
             ),
             (L1TxStatus::InvalidInputs, r#"{"status":"InvalidInputs"}"#),
+            (L1TxStatus::Abandoned, r#"{"status":"Abandoned"}"#),
         ];
 
         // check serialization and deserialization

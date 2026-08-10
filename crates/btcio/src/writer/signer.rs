@@ -1,10 +1,15 @@
 use std::sync::Arc;
 
-use bitcoin::secp256k1::XOnlyPublicKey;
+use bitcoin::{secp256k1::XOnlyPublicKey, Transaction};
 use bitcoind_async_client::traits::{Reader, Signer, Wallet};
 use strata_btc_types::TxidExt;
-use strata_db_types::{common::L1TxId, l1_broadcast::L1TxEntry, l1_writer::BundledPayloadEntry};
+use strata_db_types::{
+    common::L1TxId,
+    l1_broadcast::L1TxEntry,
+    l1_writer::{BundledPayloadEntry, L1BundleStatus},
+};
 use strata_primitives::buf::Buf32;
+use strata_storage::ops::writer::EnvelopeDataOps;
 use tracing::*;
 
 use super::{
@@ -22,6 +27,33 @@ fn to_l1_txid(txid: bitcoin::Txid) -> L1TxId {
 
 fn to_raw_buf32(txid: L1TxId) -> Buf32 {
     Buf32(txid.0)
+}
+
+async fn persist_envelope_pair(
+    payload_idx: u64,
+    payload: &BundledPayloadEntry,
+    commit: &Transaction,
+    reveal: &Transaction,
+    ops: &EnvelopeDataOps,
+    broadcaster: &L1BroadcastHandle,
+) -> Result<(L1TxId, L1TxId), EnvelopeError> {
+    let cid = to_l1_txid(commit.compute_txid());
+    let rid = to_l1_txid(reveal.compute_txid());
+    let mut linked = payload.clone();
+    linked.commit_txid = cid;
+    linked.reveal_txid = rid;
+    linked.status = L1BundleStatus::Unpublished;
+    ops.put_payload_entry_async(payload_idx, linked)
+        .await
+        .map_err(|e| EnvelopeError::Other(e.into()))?;
+    broadcaster
+        .put_tx_entry_pair(
+            (to_raw_buf32(cid), L1TxEntry::from_tx(commit)),
+            (to_raw_buf32(rid), L1TxEntry::from_tx(reveal)),
+        )
+        .await
+        .map_err(|e| EnvelopeError::Other(e.into()))?;
+    Ok((cid, rid))
 }
 
 /// Builds envelope transactions for a payload entry.
@@ -74,6 +106,7 @@ pub(crate) async fn sign_and_broadcast_payload_envelopes<R: Reader + Signer + Wa
     payload_idx: u64,
     payloadentry: &BundledPayloadEntry,
     ctx: Arc<WriterContext<R>>,
+    ops: &EnvelopeDataOps,
     broadcast_handle: &L1BroadcastHandle,
 ) -> Result<(L1TxId, L1TxId), EnvelopeError> {
     let span = debug_span!(
@@ -85,17 +118,15 @@ pub(crate) async fn sign_and_broadcast_payload_envelopes<R: Reader + Signer + Wa
     async {
         let envelope = build_and_sign_envelope_txs(&payloadentry.payload, ctx.as_ref()).await?;
 
-        let cid = to_l1_txid(envelope.commit_tx.compute_txid());
-        broadcast_handle
-            .put_tx_entry(to_raw_buf32(cid), L1TxEntry::from_tx(&envelope.commit_tx))
-            .await
-            .map_err(|e| EnvelopeError::Other(e.into()))?;
-
-        let rid = to_l1_txid(envelope.reveal_tx.compute_txid());
-        broadcast_handle
-            .put_tx_entry(to_raw_buf32(rid), L1TxEntry::from_tx(&envelope.reveal_tx))
-            .await
-            .map_err(|e| EnvelopeError::Other(e.into()))?;
+        let (cid, rid) = persist_envelope_pair(
+            payload_idx,
+            payloadentry,
+            &envelope.commit_tx,
+            &envelope.reveal_tx,
+            ops,
+            broadcast_handle,
+        )
+        .await?;
 
         info!(?cid, reveal_txid = ?rid, "envelope signed and stored for broadcast");
         Ok((cid, rid))
@@ -111,8 +142,10 @@ pub(crate) async fn sign_and_broadcast_payload_envelopes<R: Reader + Signer + Wa
 /// `payload_signature` has been filled by the signer RPC.
 pub(crate) async fn complete_reveal_and_broadcast(
     payload_idx: u64,
+    payloadentry: &BundledPayloadEntry,
     envelope: &EnvelopeData,
     signature: &[u8; 64],
+    ops: &EnvelopeDataOps,
     broadcast_handle: &L1BroadcastHandle,
 ) -> Result<L1TxId, EnvelopeError> {
     let span = debug_span!(
@@ -133,17 +166,15 @@ pub(crate) async fn complete_reveal_and_broadcast(
         )
         .map_err(EnvelopeError::Other)?;
 
-        let cid = to_l1_txid(envelope.commit_tx.compute_txid());
-        broadcast_handle
-            .put_tx_entry(to_raw_buf32(cid), L1TxEntry::from_tx(&envelope.commit_tx))
-            .await
-            .map_err(|e| EnvelopeError::Other(e.into()))?;
-
-        let rid = to_l1_txid(reveal_tx.compute_txid());
-        broadcast_handle
-            .put_tx_entry(to_raw_buf32(rid), L1TxEntry::from_tx(&reveal_tx))
-            .await
-            .map_err(|e| EnvelopeError::Other(e.into()))?;
+        let (cid, rid) = persist_envelope_pair(
+            payload_idx,
+            payloadentry,
+            &envelope.commit_tx,
+            &reveal_tx,
+            ops,
+            broadcast_handle,
+        )
+        .await?;
 
         info!(?cid, reveal_txid = ?rid, "commit and reveal stored for broadcast");
         Ok(rid)
@@ -223,9 +254,10 @@ mod test {
             .await
             .unwrap();
 
-        let (cid, rid) = sign_and_broadcast_payload_envelopes(0, &entry, ctx, &bcast_handle)
-            .await
-            .unwrap();
+        let (cid, rid) =
+            sign_and_broadcast_payload_envelopes(0, &entry, ctx, iops.as_ref(), &bcast_handle)
+                .await
+                .unwrap();
 
         // Both txids should be non-zero
         assert_ne!(cid, L1TxId::zero());
@@ -267,9 +299,11 @@ mod test {
         let bcast_handle = get_broadcast_handle();
         let entry = unsigned_test_entry();
 
-        let err = sign_and_broadcast_payload_envelopes(0, &entry, ctx, &bcast_handle)
-            .await
-            .unwrap_err();
+        let iops = get_envelope_ops();
+        let err =
+            sign_and_broadcast_payload_envelopes(0, &entry, ctx, iops.as_ref(), &bcast_handle)
+                .await
+                .unwrap_err();
 
         assert!(matches!(err, EnvelopeError::NotEnoughUtxos(_, 1000)));
     }

@@ -194,6 +194,9 @@ impl BatchDaProvider for ChunkedEnvelopeDaProvider {
                     info!(%da_block_refs, "batch DA finalized on L1");
                     Ok(DaStatus::Ready(block_refs))
                 }
+                ChunkedEnvelopeStatus::Abandoned => Ok(DaStatus::Failed {
+                    reason: "L1 publication was abandoned".into(),
+                }),
                 ChunkedEnvelopeStatus::Unsigned
                 | ChunkedEnvelopeStatus::NeedsResign
                 | ChunkedEnvelopeStatus::Unpublished

@@ -13,7 +13,11 @@ from pathlib import Path
 import flexitest
 
 from common.base_test import BaseTest
-from common.datatool import run_datatool
+from common.datatool import (
+    ALPEN_TEST_PREDICATE_FILE,
+    CHECKPOINT_TEST_PREDICATE_FILE,
+    run_datatool,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATES_DIR = REPO_ROOT / ".github" / "params" / "templates"
@@ -111,8 +115,8 @@ def generate_raw_params(tmpdir):
             "gen-ol-params",
             "--l1-anchor-file",
             str(L1_ANCHOR),
-            "--alpen-predicate",
-            "bip340-schnorr-test",
+            "--alpen-predicate-file",
+            str(ALPEN_TEST_PREDICATE_FILE),
             "--ee-params",
             str(ee_path),
             "-o",
@@ -132,8 +136,8 @@ def generate_raw_params(tmpdir):
             str(L1_ANCHOR),
             "--ol-params",
             str(ol_path),
-            "--checkpoint-predicate",
-            "bip340-schnorr-test",
+            "--checkpoint-predicate-file",
+            str(CHECKPOINT_TEST_PREDICATE_FILE),
             "--name",
             "ALPN",
             "--op-pk",

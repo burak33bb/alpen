@@ -13,12 +13,11 @@ from pathlib import Path
 import flexitest
 
 from common.base_test import BaseTest
-from common.datatool import run_datatool
+from common.datatool import GENESIS_ACCOUNTS_FIXTURE, run_datatool
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATES_DIR = REPO_ROOT / ".github" / "params" / "templates"
 L1_ANCHOR = REPO_ROOT / ".github" / "fixtures" / "l1-anchor.json"
-CHAIN_CONFIG = REPO_ROOT / "crates" / "reth" / "chainspec" / "src" / "res" / "alpen-dev-chain.json"
 
 
 PLACEHOLDER_PREFIX = "__"
@@ -83,38 +82,23 @@ def collect_placeholder_keys(obj, prefix=""):
 
 
 def generate_raw_params(tmpdir):
-    """Generate ee-params, ol-params, and asm-params using local datatool with fixture L1 anchor."""
-    ee_path = Path(tmpdir) / "ee-params.json"
+    """Generate ol-params and asm-params using local datatool with fixture L1 anchor."""
     ol_path = Path(tmpdir) / "ol-params.json"
     asm_path = Path(tmpdir) / "asm-params.json"
-
-    run_datatool(
-        [
-            "gen-ee-params",
-            "-o",
-            str(ee_path),
-            "--alpen-chain-config",
-            str(CHAIN_CONFIG),
-            "--bridge-denomination-sats",
-            "200000000",
-            "--max-withdrawal-amount-sats",
-            "1000000000",
-            "--max-withdrawal-descriptor-len",
-            "81",
-        ]
-    )
-
-    assert ee_path.exists(), f"ee-params not generated at {ee_path}"
 
     run_datatool(
         [
             "gen-ol-params",
             "--l1-anchor-file",
             str(L1_ANCHOR),
-            "--alpen-predicate",
-            "bip340-schnorr-test",
-            "--ee-params",
-            str(ee_path),
+            "--genesis-accounts",
+            str(GENESIS_ACCOUNTS_FIXTURE),
+            "--bridge-denomination-sats",
+            "200000000",
+            "--max-withdrawal-amount-sats",
+            "1000000000",
+            "--max-withdrawal-descriptor-len",
+            "81",
             "-o",
             str(ol_path),
         ]
@@ -148,7 +132,6 @@ def generate_raw_params(tmpdir):
     assert asm_path.exists(), f"asm-params not generated at {asm_path}"
 
     return {
-        "ee-params": ee_path,
         "ol-params": ol_path,
         "asm-params": asm_path,
     }

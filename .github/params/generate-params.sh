@@ -10,7 +10,7 @@ set -euo pipefail
 #   BTC_RPC_USER          - bitcoin RPC username
 #   BTC_RPC_PASSWORD      - bitcoin RPC password
 #   GENESIS_L1_HEIGHT     - genesis L1 block height
-#   CHAIN_CONFIG          - path to chainspec JSON
+#   GENESIS_ACCOUNTS      - path to the genesis snark accounts JSON from alpen-ee
 #   NETWORK               - bitcoin network (default: signet)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -53,12 +53,12 @@ require_existing_file() {
     fi
 }
 
-for var in DEPLOY_ENV DATATOOL_IMAGE_TAG BTC_RPC_URL BTC_RPC_USER BTC_RPC_PASSWORD GENESIS_L1_HEIGHT CHAIN_CONFIG; do
+for var in DEPLOY_ENV DATATOOL_IMAGE_TAG BTC_RPC_URL BTC_RPC_USER BTC_RPC_PASSWORD GENESIS_L1_HEIGHT GENESIS_ACCOUNTS; do
     require_env "${var}"
 done
 
 require_uint GENESIS_L1_HEIGHT "${GENESIS_L1_HEIGHT}"
-require_existing_file CHAIN_CONFIG "${CHAIN_CONFIG}"
+require_existing_file GENESIS_ACCOUNTS "${GENESIS_ACCOUNTS}"
 
 TEMPLATE_DIR="${SCRIPT_DIR}/templates/${DEPLOY_ENV}"
 OUTPUT_DIR="${SCRIPT_DIR}/out/${DEPLOY_ENV}"
@@ -68,7 +68,7 @@ if [ ! -d "${TEMPLATE_DIR}" ]; then
 fi
 
 DT_IMG="${ECR_REGISTRY}/strata/strata-datatool:${DATATOOL_IMAGE_TAG}"
-CHAIN_CONFIG_ABS="$(cd "$(dirname "${CHAIN_CONFIG}")" && pwd)/$(basename "${CHAIN_CONFIG}")"
+GENESIS_ACCOUNTS_ABS="$(cd "$(dirname "${GENESIS_ACCOUNTS}")" && pwd)/$(basename "${GENESIS_ACCOUNTS}")"
 
 mkdir -p "${OUTPUT_DIR}"
 WORK_DIR=$(mktemp -d)
@@ -97,11 +97,10 @@ python3 "${SCRIPT_DIR}/params-helper.py" extract-keys \
     --template-dir "${TEMPLATE_DIR}" \
     --output-dir "${WORK_DIR}"
 SAFE_HARBOUR=$(tr -d '[:space:]' < "${WORK_DIR}/safe-harbour.txt")
-EE_ACCOUNT_ID=$(tr -d '[:space:]' < "${WORK_DIR}/ee-account-id.txt")
-EE_PARAMS_TEMPLATE="${TEMPLATE_DIR}/ee-params.json"
-BRIDGE_DENOMINATION_SATS=$(json_value "${EE_PARAMS_TEMPLATE}" "bridge_params.denomination")
-MAX_WITHDRAWAL_AMOUNT_SATS=$(json_value "${EE_PARAMS_TEMPLATE}" "bridge_params.max_withdrawal_amount")
-MAX_WITHDRAWAL_DESCRIPTOR_LEN=$(json_value "${EE_PARAMS_TEMPLATE}" "bridge_params.max_withdrawal_descriptor_len")
+OL_PARAMS_TEMPLATE="${TEMPLATE_DIR}/ol-params.json"
+BRIDGE_DENOMINATION_SATS=$(json_value "${OL_PARAMS_TEMPLATE}" "bridge_params.denomination")
+MAX_WITHDRAWAL_AMOUNT_SATS=$(json_value "${OL_PARAMS_TEMPLATE}" "bridge_params.max_withdrawal_amount")
+MAX_WITHDRAWAL_DESCRIPTOR_LEN=$(json_value "${OL_PARAMS_TEMPLATE}" "bridge_params.max_withdrawal_descriptor_len")
 
 echo ""
 echo "=== Step 1: Generate raw params via datatool ==="
@@ -121,21 +120,12 @@ run_datatool() {
         "$@"
 }
 
-run_datatool "${CHAIN_CONFIG_ABS}:/app/chain.json:ro" -- \
-    gen-ee-params \
-    --alpen-chain-config /app/chain.json \
-    --account-id "${EE_ACCOUNT_ID}" \
+run_datatool "${GENESIS_ACCOUNTS_ABS}:/app/genesis-accounts.json:ro" -- \
+    gen-ol-params \
+    --genesis-accounts /app/genesis-accounts.json \
     --bridge-denomination-sats "${BRIDGE_DENOMINATION_SATS}" \
     ${MAX_WITHDRAWAL_AMOUNT_SATS:+--max-withdrawal-amount-sats "${MAX_WITHDRAWAL_AMOUNT_SATS}"} \
     --max-withdrawal-descriptor-len "${MAX_WITHDRAWAL_DESCRIPTOR_LEN}" \
-    -o /out/ee-params-raw.json
-echo "  ee-params-raw.json generated"
-
-run_datatool "${CHAIN_CONFIG_ABS}:/app/chain.json:ro" -- \
-    gen-ol-params \
-    --alpen-predicate sp1-groth16 \
-    --alpen-chain-config /app/chain.json \
-    --ee-params /out/ee-params-raw.json \
     --genesis-l1-height "${GENESIS_L1_HEIGHT}" \
     -o /out/ol-params-raw.json
 echo "  ol-params-raw.json generated"
@@ -153,7 +143,7 @@ run_datatool -- \
 echo "  asm-params-raw.json generated"
 
 # Verify raw files were actually produced
-for f in ee-params-raw.json ol-params-raw.json asm-params-raw.json; do
+for f in ol-params-raw.json asm-params-raw.json; do
     if [ ! -s "${WORK_DIR}/${f}" ]; then
         echo "ERROR: datatool did not produce ${f} (check BTC RPC connectivity)" >&2
         exit 1
@@ -166,6 +156,7 @@ echo "=== Step 2: Merge dynamic values from raw into templates ==="
 python3 "${SCRIPT_DIR}/params-helper.py" merge \
     --raw-dir "${WORK_DIR}" \
     --template-dir "${TEMPLATE_DIR}" \
+    --genesis-accounts "${GENESIS_ACCOUNTS_ABS}" \
     --output-dir "${OUTPUT_DIR}"
 
 echo ""

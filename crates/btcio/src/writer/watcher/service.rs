@@ -511,7 +511,9 @@ impl<C: WatcherServiceContext> WatcherState<C> {
                     );
                 }
 
-                self.ctx.report_status(&payloadentry, &new_status).await;
+                if should_report_l1_publication(&payloadentry.status, &new_status) {
+                    self.ctx.report_status(&payloadentry, &new_status).await;
+                }
 
                 // Update payloadentry with new status
                 let mut updated_entry = payloadentry.clone();
@@ -555,6 +557,20 @@ async fn update_l1_status(
         ];
         apply_status_updates(&status_updates, status_channel).await;
     }
+}
+
+fn is_l1_published_status(status: &L1BundleStatus) -> bool {
+    matches!(
+        status,
+        L1BundleStatus::Published | L1BundleStatus::Confirmed | L1BundleStatus::Finalized
+    )
+}
+
+fn should_report_l1_publication(
+    previous_status: &L1BundleStatus,
+    new_status: &L1BundleStatus,
+) -> bool {
+    !is_l1_published_status(previous_status) && is_l1_published_status(new_status)
 }
 
 /// Determine the status of the `PayloadEntry` based on the status of its commit and reveal
@@ -604,7 +620,7 @@ mod tests {
     use strata_csm_types::L1Payload;
     use strata_db_types::{
         common::L1TxId,
-        l1_broadcast::L1TxEntry,
+        l1_broadcast::{L1TxEntry, L1TxStatus},
         l1_writer::{BundledPayloadEntry, L1BundleStatus},
     };
     use strata_l1_txfmt::TagData;
@@ -700,12 +716,14 @@ mod tests {
 
     struct MockWatcherContext {
         stored: Mutex<HashMap<u64, BundledPayloadEntry>>,
+        tx_statuses: Mutex<HashMap<L1TxId, L1TxEntry>>,
         broadcast_handle: Arc<L1BroadcastHandle>,
         signing_mode: Mutex<EnvelopeSigningMode>,
         signing_mode_fails: Mutex<bool>,
         create_failure: Option<MockEnvelopeFailure>,
         sign_failure: Option<MockEnvelopeFailure>,
         rpc_errors: Mutex<Vec<String>>,
+        reported_statuses: Mutex<Vec<L1BundleStatus>>,
     }
 
     impl MockWatcherContext {
@@ -719,12 +737,14 @@ mod tests {
             };
             Self {
                 stored: Mutex::new(HashMap::new()),
+                tx_statuses: Mutex::new(HashMap::new()),
                 broadcast_handle: get_broadcast_handle(),
                 signing_mode: Mutex::new(signing_mode),
                 signing_mode_fails: Mutex::new(false),
                 create_failure: None,
                 sign_failure: None,
                 rpc_errors: Mutex::new(Vec::new()),
+                reported_statuses: Mutex::new(Vec::new()),
             }
         }
 
@@ -759,6 +779,16 @@ mod tests {
 
         fn rpc_error_count(&self) -> usize {
             self.rpc_errors.lock().unwrap().len()
+        }
+
+        fn reported_status_count(&self) -> usize {
+            self.reported_statuses.lock().unwrap().len()
+        }
+
+        fn set_tx_status(&self, txid: L1TxId, status: L1TxStatus) {
+            let mut entry = L1TxEntry::from_tx(&minimal_envelope_data().commit_tx);
+            entry.status = status;
+            self.tx_statuses.lock().unwrap().insert(txid, entry);
         }
 
         fn set_signing_mode(&self, signing_mode: EnvelopeSigningMode) {
@@ -825,11 +855,13 @@ mod tests {
                 .map_err(Into::into)
         }
 
-        async fn get_tx_status(&self, _txid: L1TxId) -> anyhow::Result<Option<L1TxEntry>> {
-            Ok(None)
+        async fn get_tx_status(&self, txid: L1TxId) -> anyhow::Result<Option<L1TxEntry>> {
+            Ok(self.tx_statuses.lock().unwrap().get(&txid).cloned())
         }
 
-        async fn report_status(&self, _entry: &BundledPayloadEntry, _status: &L1BundleStatus) {}
+        async fn report_status(&self, _entry: &BundledPayloadEntry, status: &L1BundleStatus) {
+            self.reported_statuses.lock().unwrap().push(status.clone());
+        }
 
         async fn report_rpc_error(&self, reason: String) {
             self.rpc_errors.lock().unwrap().push(reason);
@@ -840,6 +872,14 @@ mod tests {
         let tag = TagData::new(1, 1, vec![]).unwrap();
         let payload = L1Payload::new(vec![vec![1; 150]; 1], tag).unwrap();
         BundledPayloadEntry::new_unsigned(payload)
+    }
+
+    fn test_entry_with_broadcast_ids(status: L1BundleStatus) -> BundledPayloadEntry {
+        let mut entry = test_unsigned_entry();
+        entry.commit_txid = L1TxId::from([1u8; 32]);
+        entry.reveal_txid = L1TxId::from([2u8; 32]);
+        entry.status = status;
+        entry
     }
 
     #[tokio::test]
@@ -911,6 +951,36 @@ mod tests {
         assert_eq!(stored.reveal_txid, L1TxId::zero());
         assert_eq!(state.curr_payloadidx, 0);
         assert!(state.envelope_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_status_reports_first_publication() {
+        let ctx = MockWatcherContext::new(false);
+        let entry = test_entry_with_broadcast_ids(L1BundleStatus::Unpublished);
+        ctx.set_tx_status(entry.commit_txid, L1TxStatus::Published);
+        ctx.set_tx_status(entry.reveal_txid, L1TxStatus::Published);
+
+        let mut state = WatcherState::new(ctx, 0);
+        state.handle_broadcast_status(entry).await.unwrap();
+
+        let stored = state.ctx.get_stored(0).unwrap();
+        assert_eq!(stored.status, L1BundleStatus::Published);
+        assert_eq!(state.ctx.reported_status_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_status_does_not_report_steady_published_payload() {
+        let ctx = MockWatcherContext::new(false);
+        let entry = test_entry_with_broadcast_ids(L1BundleStatus::Published);
+        ctx.set_tx_status(entry.commit_txid, L1TxStatus::Published);
+        ctx.set_tx_status(entry.reveal_txid, L1TxStatus::Published);
+
+        let mut state = WatcherState::new(ctx, 0);
+        state.handle_broadcast_status(entry).await.unwrap();
+
+        let stored = state.ctx.get_stored(0).unwrap();
+        assert_eq!(stored.status, L1BundleStatus::Published);
+        assert_eq!(state.ctx.reported_status_count(), 0);
     }
 
     #[tokio::test]

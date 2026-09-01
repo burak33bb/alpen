@@ -68,7 +68,14 @@ fn split_scoped_key<'a>(
         actual: data.len(),
     })?;
 
-    let expected = len_prefix + id_len + tail_len;
+    let expected = len_prefix
+        .checked_add(id_len)
+        .and_then(|len| len.checked_add(tail_len))
+        .ok_or(CodecError::InvalidKeyLength {
+            schema,
+            expected: usize::MAX,
+            actual: data.len(),
+        })?;
     if data.len() != expected {
         return Err(CodecError::InvalidKeyLength {
             schema,
@@ -174,5 +181,19 @@ mod tests {
             <(RawMmrId, NodePos)>::decode_key(&encoded).expect("decode");
         assert_eq!(decoded_id, mmr_id);
         assert_eq!(decoded_pos, pos);
+    }
+
+    #[test]
+    fn scoped_key_decode_rejects_overflowing_mmr_id_length() {
+        let encoded = u64::MAX.to_be_bytes();
+
+        assert!(matches!(
+            <(RawMmrId, NodePos)>::decode_key(&encoded),
+            Err(CodecError::InvalidKeyLength { .. })
+        ));
+        assert!(matches!(
+            <(RawMmrId, LeafPos)>::decode_key(&encoded),
+            Err(CodecError::InvalidKeyLength { .. })
+        ));
     }
 }
